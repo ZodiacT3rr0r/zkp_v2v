@@ -1,144 +1,176 @@
-//! Integration tests exercising the full V2V ZKP pipeline.
-//!
-//! These tests use the library API directly (not the CLI binary)
-//! to validate end-to-end flows: commit → verify → ledger.
+//! Integration tests covering the 6-stage V2V ZKP pipeline:
+//!   Stage 1 (Audit Ledger) -> Stage 2 (Consumer) -> Stage 3 (Provider) -> Stage 4 (Profit)
+//!   -> Groth16 Preference Ordering -> Stage 5 (Linked Sufficiency)
+//!   -> Stage 6 (ZkpSum Round Settlement + Hash Chain + Merkle Inclusion Proofs).
+
+use std::path::Path;
 
 use zkp_v2v::group::PedersenCommitment;
-use zkp_v2v::ledger::AuditLedger;
+use zkp_v2v::ledger::{verify_merkle_proof, AuditLedger};
 use zkp_v2v::privacy::{
-    consumer_commit, provider_commit, prove_profit_above_margin, prove_sufficient_energy,
-    verify_consumer_commitment, verify_provider_commitment, verify_profit, verify_sufficiency,
+    consumer_commit_with_witness, parse_cm, prove_profit_above_margin_at_pl,
+    prove_round_settlement, prove_sufficient_energy_linked, provider_commit_with_witness,
+    verify_consumer_commitment, verify_profit_with_margin, verify_provider_commitment_with_floor,
+    verify_round_settlement, verify_sufficiency_linked,
 };
+use zkp_v2v::snark::{PreferenceCandidate, SnarkProver};
 
-/// End-to-end consumer flow:
-/// consumer_commit → JSON roundtrip → verify → log to ledger → retrieve
 #[test]
 fn test_end_to_end_consumer_flow() {
     let pc = PedersenCommitment::new();
     let ledger = AuditLedger::new(":memory:").expect("open ledger");
 
-    // Consumers(i,10)=30 kWh, Consumers(i,11)=15 kWh, Car_Model cap=75 kWh
-    let pkg = consumer_commit(&pc, 1, 30.0, 15.0, 75.0).expect("commit");
+    let (pkg, _wit) = consumer_commit_with_witness(&pc, 1, 30.0, 15.0, 75.0).expect("commit");
     let json = serde_json::to_string(&pkg).expect("serialize");
 
-    // Simulate MATLAB → coordinator JSON transfer
     let pkg2: zkp_v2v::privacy::ConsumerProofPackage =
         serde_json::from_str(&json).expect("deserialize");
     assert!(
         verify_consumer_commitment(&pc, &pkg2),
-        "consumer proof must verify after roundtrip"
+        "consumer proof must verify after JSON roundtrip"
     );
 
-    // Log to audit ledger
-    ledger
+    let id = ledger
         .log_proof("consumer_1", "commit_consumer", &json)
         .expect("log");
-    let entries = ledger
-        .get_proofs_by_actor("consumer_1")
-        .expect("query");
+    let entries = ledger.get_proofs_by_actor("consumer_1").expect("query");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].action, "commit_consumer");
+    assert!(ledger.verify_chain().expect("chain"));
+    let mp = ledger.generate_merkle_proof(id).expect("merkle proof");
+    assert!(verify_merkle_proof(&mp));
 }
 
-/// End-to-end provider flow:
-/// provider_commit → JSON roundtrip → verify → log to ledger
 #[test]
 fn test_end_to_end_provider_flow() {
     let pc = PedersenCommitment::new();
     let ledger = AuditLedger::new(":memory:").expect("open ledger");
 
-    // Providers(k,6)=15 c/kWh, Po=8, avail=50 kWh
-    let pkg = provider_commit(&pc, 10, 50.0, 15.0, 8.0).expect("commit");
+    let (pkg, _wit) = provider_commit_with_witness(&pc, 10, 50.0, 15.0, 8.0).expect("commit");
     let json = serde_json::to_string(&pkg).expect("serialize");
 
     let pkg2: zkp_v2v::privacy::ProviderProofPackage =
         serde_json::from_str(&json).expect("deserialize");
     assert!(
-        verify_provider_commitment(&pc, &pkg2),
-        "provider proof must verify after roundtrip"
+        verify_provider_commitment_with_floor(&pc, &pkg2, 8.0),
+        "provider proof must verify against grid floor 8.0"
+    );
+    assert!(
+        !verify_provider_commitment_with_floor(&pc, &pkg2, 10.0),
+        "provider proof committed to floor 8.0 must not pass stricter floor 10.0"
     );
 
     ledger
         .log_proof("provider_10", "commit_provider", &json)
         .expect("log");
-    let entries = ledger
-        .get_proofs_by_actor("provider_10")
-        .expect("query");
-    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        ledger.get_proofs_by_actor("provider_10").expect("query").len(),
+        1
+    );
 }
 
-/// End-to-end matching flow simulating the Code.m pipeline:
-/// 1. Consumer commits (PATCH-2)
-/// 2. Provider commits (PATCH-3)
-/// 3. Profit proof (PATCH-4)
-/// 4. Sufficiency proof (PATCH-5)
-/// 5. All proofs verified and logged
 #[test]
-fn test_end_to_end_matching_flow() {
+fn test_end_to_end_full_six_stage_matching_flow() {
     let pc = PedersenCommitment::new();
+    let snark = SnarkProver::new(Path::new("circuits/build")).expect("load Groth16 circuit");
     let ledger = AuditLedger::new(":memory:").expect("open ledger");
 
-    // PATCH-2: Consumer commits
-    let cpkg = consumer_commit(&pc, 1, 30.0, 15.0, 75.0).expect("consumer commit");
-    assert!(verify_consumer_commitment(&pc, &cpkg));
+    // Stage 2: Two consumers commit locally (retaining private witnesses)
+    let (cpkg1, cwit1) = consumer_commit_with_witness(&pc, 1, 30.0, 15.0, 75.0).expect("c1");
+    let (cpkg2, cwit2) = consumer_commit_with_witness(&pc, 2, 20.0, 10.0, 60.0).expect("c2");
+    assert!(verify_consumer_commitment(&pc, &cpkg1));
+    assert!(verify_consumer_commitment(&pc, &cpkg2));
 
-    // PATCH-3: Provider commits
-    let ppkg = provider_commit(&pc, 10, 50.0, 15.0, 8.0).expect("provider commit");
-    assert!(verify_provider_commitment(&pc, &ppkg));
+    // Stage 3: Provider commits locally against Po = 8.0
+    let (ppkg, pwit) = provider_commit_with_witness(&pc, 10, 50.0, 15.0, 8.0).expect("p10");
+    assert!(verify_provider_commitment_with_floor(&pc, &ppkg, 8.0));
 
-    // PATCH-4: Profit proof (Profit_P{10}(j,1) = 85 cents, ProfitMargin = 30)
-    let profit_pf = prove_profit_above_margin(&pc, 10, 1, 85.0, 30.0);
-    assert!(profit_pf.is_some(), "profit >= margin → Some");
-    let profit_pf = profit_pf.expect("profit proof");
-    assert!(verify_profit(&pc, &profit_pf));
+    // Stage 4: Bound profit proof against ProfitMargin = 30.0
+    let profit_pf =
+        prove_profit_above_margin_at_pl(&pc, 10, 1, 5, 197.4, 30.0).expect("profit proof");
+    assert!(verify_profit_with_margin(&pc, &profit_pf, 30.0));
 
-    // PATCH-5: Sufficiency proof (avail=50, req=30 → surplus=20)
-    let suff_pf = prove_sufficient_energy(&pc, 10, 1, 50.0, 30.0);
-    assert!(suff_pf.is_some(), "sufficient energy → Some");
-    let suff_pf = suff_pf.expect("sufficiency proof");
-    assert!(verify_sufficiency(&pc, &suff_pf));
-
-    // Log all proofs
-    ledger
-        .log_proof(
-            "consumer_1",
-            "commit_consumer",
-            &serde_json::to_string(&cpkg).expect("json"),
+    // Groth16 preference ordering: Provider 10 proves C1 (profit 19740) >= C2 (profit 13160)
+    let pref_pf = snark
+        .prove_preference_order(
+            1,
+            5,
+            "provider",
+            10,
+            false,
+            &[
+                PreferenceCandidate::new(1, 19_740),
+                PreferenceCandidate::new(2, 13_160),
+            ],
         )
-        .expect("log");
-    ledger
-        .log_proof(
-            "provider_10",
-            "commit_provider",
-            &serde_json::to_string(&ppkg).expect("json"),
-        )
-        .expect("log");
-    ledger
-        .log_proof(
-            "provider_10",
-            "prove_profit",
-            &serde_json::to_string(&profit_pf).expect("json"),
-        )
-        .expect("log");
-    ledger
-        .log_proof(
-            "provider_10",
-            "prove_sufficiency",
-            &serde_json::to_string(&suff_pf).expect("json"),
-        )
-        .expect("log");
+        .expect("pref proof");
+    assert!(snark.verify_preference_order(&pref_pf).expect("verify pref"));
 
-    // Verify ledger contents
-    let all = ledger.get_all_proofs().expect("get_all");
-    assert_eq!(all.len(), 4, "4 proofs logged");
+    // Stage 5: Cross-stage homomorphically linked sufficiency proof (P10 -> C1)
+    let cm_avail = parse_cm(&ppkg.cm_avail).unwrap();
+    let cm_req1 = parse_cm(&cpkg1.cm_req).unwrap();
+    let cm_req2 = parse_cm(&cpkg2.cm_req).unwrap();
+    let suff_pf = prove_sufficient_energy_linked(
+        &pc,
+        10,
+        1,
+        50.0,
+        &pwit.r_avail_biguint().unwrap(),
+        30.0,
+        &cwit1.r_req_biguint().unwrap(),
+    )
+    .expect("linked sufficiency");
+    assert!(verify_sufficiency_linked(&pc, &suff_pf, &cm_avail, &cm_req1));
+    assert!(
+        !verify_sufficiency_linked(&pc, &suff_pf, &cm_avail, &cm_req2),
+        "linked proof for C1 must fail against C2's commitment"
+    );
 
-    let p10 = ledger
-        .get_proofs_by_actor("provider_10")
-        .expect("by_actor");
-    assert_eq!(p10.len(), 3, "provider_10 has 3 entries");
+    // Stage 6: Round settlement ZkpSum over Stage 2 consumer commitments
+    let settlement = prove_round_settlement(
+        &pc,
+        1,
+        vec![1, 2],
+        vec![10, 11],
+        &[cwit1.req_wh, cwit2.req_wh],
+        &[cwit1.r_req_biguint().unwrap(), cwit2.r_req_biguint().unwrap()],
+    )
+    .expect("settlement");
+    assert_eq!(settlement.total_energy_wh, 50_000);
+    assert!(verify_round_settlement(
+        &pc,
+        &settlement,
+        &[cm_req1, cm_req2]
+    ));
 
-    let c1 = ledger
-        .get_proofs_by_actor("consumer_1")
-        .expect("by_actor");
-    assert_eq!(c1.len(), 1, "consumer_1 has 1 entry");
+    // Log every stage to the tamper-evident hash-chained + Merkle audit ledger
+    let id1 = ledger
+        .log_proof("consumer_1", "commit_consumer", &serde_json::to_string(&cpkg1).unwrap())
+        .unwrap();
+    ledger
+        .log_proof("provider_10", "commit_provider", &serde_json::to_string(&ppkg).unwrap())
+        .unwrap();
+    ledger
+        .log_proof("provider_10", "prove_profit", &serde_json::to_string(&profit_pf).unwrap())
+        .unwrap();
+    ledger
+        .log_proof("provider_10", "prove_preference_order", &serde_json::to_string(&pref_pf).unwrap())
+        .unwrap();
+    ledger
+        .log_proof("provider_10", "prove_sufficiency_linked", &serde_json::to_string(&suff_pf).unwrap())
+        .unwrap();
+    let id_last = ledger
+        .log_proof("coordinator", "prove_round_settlement", &serde_json::to_string(&settlement).unwrap())
+        .unwrap();
+
+    assert_eq!(ledger.get_all_proofs().unwrap().len(), 6);
+    assert!(ledger.verify_chain().unwrap());
+
+    let root = ledger.compute_merkle_root().unwrap();
+    let mp1 = ledger.generate_merkle_proof(id1).unwrap();
+    let mp_last = ledger.generate_merkle_proof(id_last).unwrap();
+    assert_eq!(mp1.root_hash, root);
+    assert_eq!(mp_last.root_hash, root);
+    assert!(verify_merkle_proof(&mp1));
+    assert!(verify_merkle_proof(&mp_last));
 }

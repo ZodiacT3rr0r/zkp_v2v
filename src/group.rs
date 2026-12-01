@@ -1,15 +1,15 @@
-//! Pedersen commitment scheme over the IKE Group 2 safe prime.
+//! Pedersen commitment scheme over the RFC 2409 IKE Group 2 safe prime.
 //!
 //! Group parameters:
-//!   P = RFC 2409 IKE Group 2 safe prime (1024-bit)
-//!   G = 2
-//!   Q = (P - 1) / 2
+//!   P = RFC 2409 IKE Group 2 safe prime (1024-bit), P = 2Q + 1
+//!   G = 2  (quadratic residue mod P, generates prime-order subgroup G_Q)
+//!   Q = (P - 1) / 2  (Sophie Germain prime, 1023-bit)
 //!   H = u^2 mod P where u is derived via domain-separated SHA-256 hash-to-subgroup
 //!       (nothing-up-my-sleeve construction — nobody knows log_G(H))
 
 use num_bigint::{BigUint, RandBigInt};
-use num_traits::One;
-use sha2::{Sha256, Digest};
+use num_traits::{One, Zero};
+use sha2::{Digest, Sha256};
 
 /// IKE Group 2 safe prime P (1024-bit), hex-encoded.
 const P_HEX: &str = "\
@@ -29,14 +29,20 @@ pub struct PedersenCommitment {
     pub q: BigUint,
 }
 
+impl Default for PedersenCommitment {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PedersenCommitment {
     /// Construct a new PedersenCommitment with the IKE Group 2 parameters.
     ///
-    /// H is derived via nothing-up-my-sleeve hash-to-subgroup (NOT G^seed):
+    /// H is derived via nothing-up-my-sleeve hash-to-subgroup:
     ///   u = expand_sha256("V2V_ZKP_h_v2_num") mod (P - 3) + 2
     ///   H = u^2 mod P  (projects u directly into prime-order-Q subgroup G_Q)
-    /// Because H is never computed by raising G to a known exponent, nobody
-    /// knows log_G(H), preserving computational binding.
+    /// Because H is not computed as a known power of G, log_G(H) is unknown,
+    /// preserving computational binding.
     pub fn new() -> Self {
         let p = BigUint::parse_bytes(P_HEX.as_bytes(), 16)
             .expect("P_HEX is a valid hex constant");
@@ -59,6 +65,10 @@ impl PedersenCommitment {
             h != BigUint::one() && h != g && h.modpow(&q, &p) == BigUint::one(),
             "derived H must be a non-trivial generator of subgroup G_Q"
         );
+        assert!(
+            g.modpow(&q, &p) == BigUint::one(),
+            "G must lie in prime-order subgroup G_Q"
+        );
 
         PedersenCommitment { p, g, h, q }
     }
@@ -71,6 +81,13 @@ impl PedersenCommitment {
             && elem.modpow(&self.q, &self.p) == BigUint::one()
     }
 
+    /// Check that scalar `s` is canonical in Z_Q: 0 <= s < Q.
+    /// Enforcing canonical scalars in verifiers prevents response malleability
+    /// (replacing z with z + k*Q yields an identical group exponentiation).
+    pub fn is_valid_scalar(&self, s: &BigUint) -> bool {
+        s < &self.q
+    }
+
     /// Commit to value `x` with randomness `r`: Cm(x,r) = G^x · H^r mod P
     pub fn commit(&self, x: &BigUint, r: &BigUint) -> BigUint {
         let gx = self.g.modpow(x, &self.p);
@@ -78,7 +95,7 @@ impl PedersenCommitment {
         (gx * hr) % &self.p
     }
 
-    /// Commit to value `x` with a fresh random `r`.
+    /// Commit to value `x` with a fresh random `r` in {1, ..., Q-1}.
     /// Returns (commitment, r).
     pub fn commit_with_random(&self, x: &BigUint) -> (BigUint, BigUint) {
         let r = self.rand_zq();
@@ -88,7 +105,7 @@ impl PedersenCommitment {
 
     /// Verify that `cm` is a valid commitment to `(x, r)`.
     pub fn verify_open(&self, cm: &BigUint, x: &BigUint, r: &BigUint) -> bool {
-        &self.commit(x, r) == cm
+        self.is_valid_element(cm) && &self.commit(x, r) == cm
     }
 
     /// Homomorphic multiplication: cm1 · cm2 mod P
@@ -108,23 +125,45 @@ impl PedersenCommitment {
         let mut rng = rand::rngs::OsRng;
         loop {
             let v = rng.gen_biguint_below(&self.q);
-            if v > BigUint::from(0u32) {
+            if !v.is_zero() {
                 return v;
             }
         }
     }
 
-    /// Modular inverse of `a` mod Q: a^(Q-2) mod Q.
-    pub fn modinv(&self, a: &BigUint) -> BigUint {
+    /// Checked modular inverse of `a` mod Q: returns None if a ≡ 0 (mod Q).
+    pub fn checked_modinv(&self, a: &BigUint) -> Option<BigUint> {
+        let a_mod = a % &self.q;
+        if a_mod.is_zero() {
+            return None;
+        }
         let exp = &self.q - BigUint::from(2u32);
-        a.modpow(&exp, &self.q)
+        Some(a_mod.modpow(&exp, &self.q))
+    }
+
+    /// Modular inverse of `a` mod Q: a^(Q-2) mod Q.
+    /// Panics if a ≡ 0 (mod Q).
+    pub fn modinv(&self, a: &BigUint) -> BigUint {
+        self.checked_modinv(a)
+            .expect("modinv: cannot invert 0 mod Q")
+    }
+
+    /// Checked modular inverse of `a` mod P: returns None if a ≡ 0 (mod P).
+    pub fn checked_modinv_p(&self, a: &BigUint) -> Option<BigUint> {
+        let a_mod = a % &self.p;
+        if a_mod.is_zero() {
+            return None;
+        }
+        let exp = &self.p - BigUint::from(2u32);
+        Some(a_mod.modpow(&exp, &self.p))
     }
 
     /// Modular inverse of `a` mod P: a^(P-2) mod P.
-    /// Needed by OR-proof to divide commitments in the group Z*_P.
+    /// Needed by OR-proof and homomorphic subtraction in Z*_P.
+    /// Panics if a ≡ 0 (mod P).
     pub fn modinv_p(&self, a: &BigUint) -> BigUint {
-        let exp = &self.p - BigUint::from(2u32);
-        a.modpow(&exp, &self.p)
+        self.checked_modinv_p(a)
+            .expect("modinv_p: cannot invert 0 mod P")
     }
 }
 
@@ -132,7 +171,7 @@ impl PedersenCommitment {
 mod tests {
     use super::*;
     use num_bigint::BigUint;
-    use num_traits::One;
+    use num_traits::{One, Zero};
 
     #[test]
     fn test_commit_open() {
@@ -188,6 +227,8 @@ mod tests {
         let inv = pc.modinv(&a);
         let product = (&a * &inv) % &pc.q;
         assert_eq!(product, BigUint::one(), "a * modinv(a) mod Q must be 1");
+        assert!(pc.checked_modinv(&BigUint::zero()).is_none());
+        assert!(pc.checked_modinv(&pc.q).is_none());
     }
 
     #[test]
@@ -197,6 +238,17 @@ mod tests {
         let inv = pc.modinv_p(&a);
         let product = (&a * &inv) % &pc.p;
         assert_eq!(product, BigUint::one(), "a * modinv_p(a) mod P must be 1");
+        assert!(pc.checked_modinv_p(&BigUint::zero()).is_none());
+        assert!(pc.checked_modinv_p(&pc.p).is_none());
+    }
+
+    #[test]
+    fn test_scalar_validity() {
+        let pc = PedersenCommitment::new();
+        assert!(pc.is_valid_scalar(&BigUint::zero()));
+        assert!(pc.is_valid_scalar(&(&pc.q - BigUint::one())));
+        assert!(!pc.is_valid_scalar(&pc.q));
+        assert!(!pc.is_valid_scalar(&(&pc.q + BigUint::one())));
     }
 
     #[test]
